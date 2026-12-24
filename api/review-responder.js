@@ -1,4 +1,4 @@
-import { isCron, withoutEmDashes, escapeHtml } from './_shared.js';
+import { isCron, withoutEmDashes, escapeHtml, throttled } from './_shared.js';
 import { REVIEW_COUNT } from './_business-facts.js';
 import { GBP_LOCATION_URL, getAccessToken } from './_gbp.js';
 import { alertOwners } from './_owner-alert.js';
@@ -85,7 +85,28 @@ function ownerEmail(row) {
   };
 }
 
+function draftFailureEmail(failures) {
+  const count = `${failures.length} review${failures.length === 1 ? '' : 's'}`;
+  const intro = `The AI could not write a reply for ${count}. It tries again every hour. You can also reply yourself in Google Business Profile.`;
+  const items = failures.map(({ row, error }) => ({
+    who: `${row.reviewer_name}, ${row.star_rating} stars`,
+    review: row.review_text || '(rating only, no written review)',
+    error,
+  }));
+  return {
+    subject: `Review reply drafts are failing (${count} waiting)`,
+    text: `${intro}\n\n${items.map((i) => `${i.who}:\n${i.review}\nError: ${i.error}`).join('\n\n')}`,
+    html: `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.5;color:#1c2b36;max-width:600px;">
+<p>${intro}</p>${items.map((i) => `
+<p><strong>${escapeHtml(i.who)}</strong></p>
+<p style="white-space:pre-wrap;">${escapeHtml(i.review)}</p>
+<p style="color:#5a6b78;font-size:13px;">Error: ${escapeHtml(i.error)}</p>`).join('')}
+</div>`,
+  };
+}
+
 const MAX_OWNER_EMAILS_PER_RUN = 5;
+const DRAFT_FAILURE_ALERT_MS = 24 * 60 * 60 * 1000;
 
 export default async function handler(req, res) {
   if (!isCron(req)) return res.status(401).json({ error: 'Unauthorized' });
@@ -115,6 +136,7 @@ export default async function handler(req, res) {
 
     const drafts = await loadDrafts(unreplied.map((review) => review.reviewId));
     const results = [];
+    const failures = [];
     let emailsSent = 0;
 
     for (const review of unreplied) {
@@ -139,6 +161,9 @@ export default async function handler(req, res) {
           } catch (err) {
             console.error(`review-responder: no draft for review ${reviewId}: ${err.message}`);
             results.push({ reviewId, status: 'draft_failed' });
+            if (!await throttled(`review-draft-failed:${reviewId}`, DRAFT_FAILURE_ALERT_MS)) {
+              failures.push({ row: fresh, error: err.message });
+            }
             continue;
           }
           fresh.hold_reason = replyHoldReason(fresh.draft_text);
@@ -161,6 +186,8 @@ export default async function handler(req, res) {
       }
       results.push({ reviewId, status: row.status, emailed });
     }
+
+    if (failures.length > 0) await alertOwners(draftFailureEmail(failures));
 
     return res.status(200).json({ message: `Processed ${unreplied.length} unreplied reviews`, results });
   } catch (err) {

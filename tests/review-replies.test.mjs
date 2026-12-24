@@ -123,6 +123,49 @@ test('a low-star review gets no draft and exactly one "needs a human reply" emai
   }
 });
 
+function throttleTable() {
+  const rows = new Map();
+  return { rows, route: [/rest\/v1\/alert_throttle/, (call) => {
+    if (call.method === 'POST') {
+      rows.set(call.json.key, call.json);
+      return json([], 201);
+    }
+    const row = rows.get((new URL(call.url).searchParams.get('key') || '').replace(/^eq\./, ''));
+    return json(row ? [row] : []);
+  }] };
+}
+
+test('failed drafts send the owners one email per run, once a day per review, and keep retrying', async () => {
+  const drafts = draftsTable();
+  const throttle = throttleTable();
+  const failing = ['api.anthropic.com/v1/messages', () => json({ error: { message: 'You have reached your specified API usage limits.' } }, 400)];
+  const reviews = [
+    { ...fiveStar, reviewId: 'rev-fail-1', comment: 'Lovely <b>day</b> out.' },
+    { ...fiveStar, reviewId: 'rev-fail-2', reviewer: { displayName: 'Lee Example' } },
+  ];
+  const routes = [token, reviewList(reviews), drafts.route, throttle.route, failing, mail];
+
+  const first = await runCron(routes);
+  assert.equal(first.res.statusCode, 200);
+  const sent = of(first.calls, 'api.resend.com');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].json.subject, /^Review reply drafts are failing/);
+  assert.ok(sent[0].json.text.includes('Dana Example'));
+  assert.ok(sent[0].json.text.includes('Lee Example'));
+  assert.ok(sent[0].json.text.includes('You have reached your specified API usage limits.'));
+  assert.ok(sent[0].json.html.includes('Lovely &lt;b&gt;day&lt;/b&gt; out.'));
+  assert.doesNotMatch(sent[0].json.subject + sent[0].json.text + sent[0].json.html, /\u2014/);
+  assert.equal(drafts.table.size, 0, 'a failed draft is not stored, so the next run tries again');
+
+  const second = await runCron(routes);
+  assert.equal(of(second.calls, 'api.anthropic.com').length, 2);
+  assert.equal(of(second.calls, 'api.resend.com').length, 0);
+
+  const recovered = await runCron([token, reviewList(reviews), drafts.route, throttle.route, model('Thank you for cruising with us!'), mail]);
+  assert.equal(of(recovered.calls, 'api.resend.com').length, 2);
+  assert.equal(drafts.table.get('rev-fail-1').status, 'pending');
+});
+
 test('nothing is drafted or sent when the drafts table cannot be read', async () => {
   const { calls, res } = await runCron([
     token, reviewList([fiveStar, twoStar]),
